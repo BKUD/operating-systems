@@ -10,6 +10,7 @@
 #include <sys/mman.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include <sys/prctl.h>
 
 struct SharedSemaphores::State {
     sem_t host;
@@ -178,14 +179,26 @@ ChildProcess ChildProcess::spawn(Entry entry, void* context) {
         );
     }
 
-    const pid_t child = fork();
+   	const pid_t parent_pid = getpid();
+	const pid_t child = fork();
 
     if (child == -1) {
         throw_system_error("fork");
     }
 
     if (child == 0) {
-        int result = 127;
+		 // Terminate the child if the host process exits.
+    	if (prctl(PR_SET_PDEATHSIG, SIGTERM) == -1) {
+        	_exit(126);
+    	}
+
+    	// Check whether the parent exited before the signal was installed.
+    	if (getppid() != parent_pid) {
+       		 _exit(125);
+    	}
+
+
+		int result = 127;
 
         try {
             result = entry(context);

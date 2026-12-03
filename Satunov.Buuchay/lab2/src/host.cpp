@@ -133,80 +133,144 @@ int child_main(void* raw_context) {
 
         std::string line;
 
-        while (running.load()) {
-            pollfd input_descriptor{
-                STDIN_FILENO,
-                POLLIN,
-                0
-            };
 
-            const int ready = ::poll(
-                &input_descriptor,
-                1,
-                200
-            );
+		std::string pending_input;
+		char input_buffer[4096];
 
-            if (ready == -1) {
-                if (errno == EINTR) {
-                    continue;
-                }
+		auto process_line = [&](std::string line) -> bool {
+    		if (!line.empty() && line.back() == '\r') {
+        		line.pop_back();
+    		}
 
-                throw std::system_error(
-                    errno,
-                    std::generic_category(),
-                    "poll(stdin)"
-                );
-            }
+    		if (line == "/quit") {
+        		return false;
+    		}
 
-            if (ready == 0) {
-                continue;
-            }
+    		auto kind = chat::MessageKind::Broadcast;
 
-            if ((input_descriptor.revents &
-                 (POLLERR | POLLNVAL)) != 0) {
-                break;
-            }
+    		if (line.starts_with("/private ")) {
+        		kind = chat::MessageKind::Private;
+        		line.erase(0, 9);
+    		}
 
-            if ((input_descriptor.revents & POLLIN) == 0) {
-                if ((input_descriptor.revents & POLLHUP) != 0) {
-                    break;
-                }
+    		if (line.empty()) {
+        		return true;
+    		}
 
-                continue;
-            }
+    		const bool sent = endpoint.send(
+        		kind,
+        		std::move(line)
+    		);
 
-            if (!std::getline(std::cin, line)) {
-                break;
-            }
+    		{
+        		std::lock_guard lock(output_mutex);
 
-            if (line == "/quit") {
-                break;
-            }
+        		if (!sent) {
+            		std::cout << "Message was not sent.\n";
+        		}
 
-            auto kind = chat::MessageKind::Broadcast;
+        		std::cout << "> " << std::flush;
+    		}
 
-            if (line.starts_with("/private ")) {
-                kind = chat::MessageKind::Private;
-                line.erase(0, 9);
-            }
+    		return running.load();
+		};
 
-            if (line.empty()) {
-                continue;
-            }
+		while (running.load()) {
+    		pollfd input_descriptor{
+        		STDIN_FILENO,
+        		POLLIN,
+       		 0
+    		};
 
-            const bool sent = endpoint.send(
-                kind,
-                std::move(line)
-            );
+    		const int ready = ::poll(
+        		&input_descriptor,
+       		 	1,
+        		200
+    		);
 
-            std::lock_guard lock(output_mutex);
+    		if (ready == -1) {
+        		if (errno == EINTR) {
+            		continue;
+        		}
 
-            if (!sent) {
-                std::cout << "Message was not sent.\n";
-            }
+        		throw std::system_error(
+            		errno,
+            		std::generic_category(),
+            		"poll(stdin)"
+        		);
+    		}
 
-            std::cout << "> " << std::flush;
-        }
+    		if (ready == 0) {
+        		continue;
+    		}
+
+    		if ((input_descriptor.revents &
+         		(POLLERR | POLLNVAL)) != 0) {
+        		break;
+    		}
+
+    		if ((input_descriptor.revents &
+         		(POLLIN | POLLHUP)) == 0) {
+        		continue;
+    		}
+
+    		const ssize_t count = ::read(
+        		STDIN_FILENO,
+        		input_buffer,
+        		sizeof(input_buffer)
+    		);
+
+    		if (count == -1) {
+        		if (errno == EINTR ||
+            		errno == EAGAIN ||
+            		errno == EWOULDBLOCK) {
+            		continue;
+        		}
+
+        		throw std::system_error(
+            		errno,
+            		std::generic_category(),
+            		"read(stdin)"
+        		);
+    		}
+
+    		if (count == 0) {
+        		if (!pending_input.empty()) {
+            		if (!process_line(std::move(pending_input))) {
+                		running.store(false);
+            		}
+        		}
+
+        		break;
+    		}
+
+    		pending_input.append(
+        		input_buffer,
+        		static_cast<std::string::size_type>(count)
+    		);
+
+    		std::string::size_type newline_position;
+
+    		while ((newline_position =
+                		pending_input.find('\n')) !=
+           		std::string::npos) {
+
+        		std::string current_line =
+            		pending_input.substr(0, newline_position);
+
+        		pending_input.erase(0, newline_position + 1);
+
+        		if (!process_line(std::move(current_line))) {
+            		running.store(false);
+           			break;
+        		}
+
+        		if (!running.load()) {
+           			break;
+        		}
+    		}
+		}
+
 
         running.store(false);
         receiver.request_stop();
